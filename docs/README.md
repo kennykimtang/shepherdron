@@ -98,3 +98,21 @@ N 배 크게 들어갑니다. 머리 모델에서는 분할 없이도 충분해 
 기체가 핫스팟 위에 떠서 멀리 보낸 사람을 못 보는 실제 상황이 마지막 줄입니다.
 
 운용 절차는 [DEMO.md](../DEMO.md) 를 보세요.
+
+---
+
+### 안드로이드 폰의 T10 화면을 웹사이트로 중계하기
+
+T10 조종기를 안드로이드 폰에 OTG 로 꽂아 공식 앱(Skydroid FPV 등)으로 보고 있을 때, 두 가지 방법으로 웹사이트에 바로 연결할 수 있습니다. (안드로이드 Chrome 은 웹 표준 `getDisplayMedia()` 화면 공유를 지원하지 않으므로 폰 브라우저 단독 캡처는 불가합니다.)
+
+1. **HTTP / RTSP 중계 (`scripts/serve_web.py --camera`)**
+   - 폰에 화면 중계 앱(예: *Screen Stream over HTTP* → `/stream.mjpeg`, 또는 RTSP 서버 앱)을 켜 두고 Skydroid 앱을 전체화면으로 띄웁니다.
+   - 같은 Wi-Fi / 폰 핫스팟에 붙은 노트북에서 실행:
+     ```bash
+     ./.venv/bin/python scripts/serve_web.py --camera http://<폰IP>:8080/stream.mjpeg
+     # 또는 RTSP (H.264 면 재압축 없이 WebCodecs 직통)
+     ./.venv/bin/python scripts/serve_web.py --camera rtsp://<폰IP>:8554/live
+     ```
+   - `http://localhost:8080` (같은 Wi-Fi 기기는 `http://<노트북IP>:8080`) 을 열면 바로 재생됩니다.
+2. **PC 미러링 + 웹사이트 화면 공유 (`화면 공유 (창·미러링)`)**
+   - 노트북에 `scrcpy` 등으로 폰 화면을 띄워 두고 웹사이트 첫 화면에서 **화면 공유 (창·미러링)** 를 누르면, 별도 파이썬 서버 없이 GitHub Pages(`https://`)에서도 바로 T10 앱 창을 잡아 분석할 수 있습니다. (QR 링크로 다른 발표 PC 에 보내는 화면에서도 **화면 공유** 전환이 가능합니다.)

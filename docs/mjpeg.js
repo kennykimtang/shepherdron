@@ -39,6 +39,19 @@ export class MjpegSplitter {
   }
 }
 
+/** JPEG 머리말에서 [가로, 세로]. 못 찾으면 null. */
+export function jpegSize(b) {
+  let i = 2;
+  while (i + 9 < b.length && b[i] === 0xff) {
+    const m = b[i + 1];
+    if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+      return [(b[i + 7] << 8) | b[i + 8], (b[i + 5] << 8) | b[i + 6]];
+    }
+    i += 2 + ((b[i + 2] << 8) | b[i + 3]);
+  }
+  return null;
+}
+
 function mark(b, x, from) {
   for (let i = Math.max(0, from); i < b.length - 1; i++) {
     if (b[i] === 0xff && b[i + 1] === x) return i;

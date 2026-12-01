@@ -1,15 +1,17 @@
 /* 브라우저 머리 검출 — onnxruntime-web.
  *
- * 쓰는 가중치는 머리 한 클래스만 학습한 YOLO11n 이다
- * (huggingface.co/wesjos/YOLO-head-detection, AGPL-3.0).
- * 같은 저자의 11s 와 CrowdHuman 2클래스 11s 도 재 봤는데, 11n 이 머리를
- * 88% 만큼 잡으면서 세 배 빨랐다. 추론이 느리면 박스가 영상보다 늦게 따라와
- * 눈에 띄게 어긋나므로, 군중 검출에서는 이쪽이 낫다.
- *   (1280x720 마라톤 출발선, conf 0.25, CPU)
- *     CrowdHuman 11s 2클래스  38MB  136개  303ms
- *     11n-head                11MB  120개   94ms
- *     v8n-head                12MB  118개  110ms
- *     11s-head                38MB  101개  253ms
+ * 가중치는 CrowdHuman 머리로 학습한 YOLO26n + P2(작은 물체용 머리)다.
+ * (huggingface.co/wesjos/YOLO26n-Crowdhuman-Head-Detection, AGPL-3.0 + CC BY-NC-4.0)
+ * **비상업 용도만 된다.** 사업화나 특허 실시 때는 모델을 바꿔야 한다.
+ *
+ * 예전 11n-head(640) 과 정답이 있는 사진으로 견준 값 (2026-12-01, IoU 0.4, AP%)
+ *                     강의실A  강의실B   군중    드론 시점(40px 이상)
+ *     11n-head 640      69.2     77.5    46.5      8.8
+ *     이 모델 960       79.0     91.0    85.4       —
+ *     이 모델 1280      79.9     90.6    87.4      80.4
+ *   군중 사진은 이 모델의 검증 세트라 후하게 나온다. 강의실과 드론은 처음 보는 것이다.
+ *
+ * 입력은 960x544 다. 우리 영상은 16:9 라 정사각 640 은 화소의 44% 를 여백에 버렸다.
  *
  * COCO 로 학습한 yolov8n 의 person 은 전신 박스를 기대하고 배운 탓에, 몸통이
  * 앞사람에 가린 군중에서는 거의 못 잡는다. 마라톤 출발선 사진(2589x1458,
@@ -17,7 +19,7 @@
  * 머리뿐이라 머리로 바꿨다. 같은 사진 같은 조건에서 136명이 나온다.
  * 드론은 내려다보므로 머리 위치가 곧 그 사람의 지상 위치이기도 하다.
  *
- *   1. 640x640 레터박스, 여백은 114, 가운데 정렬
+ *   1. 960x544 레터박스, 여백은 114, 가운데 정렬
  *   2. RGB · CHW · /255
  *   3. 출력 [1,5,8400] 에서 0~3 행이 cx,cy,w,h, 4 행이 머리 점수
  *      — 클래스가 하나뿐이라 coco 80 클래스판의 84 행이 5 행으로 줄었다.
@@ -50,7 +52,7 @@ const ORT_BASE = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
  * 바꿔야 브라우저가 새 모델을 받는다. 잊지 않게 테스트가 확인한다
  * (tests/test_web_assets.py).
  */
-export const MODEL_REV = "7f954b6e828f";
+export const MODEL_REV = "760353f5987e";
 const DB_NAME = "shepherdron", DB_STORE = "models";
 
 function idb() {
@@ -110,7 +112,7 @@ export async function modelCached(url = "./head.onnx") {
   const b = await idbGet(keyOf(url));
   return !!(b && b.byteLength > 1e6);
 }
-export const INPUT = 640;
+export const INPUT_W = 960, INPUT_H = 544;
 export const HEAD_CLASS = 1;
 const OVERLAP = 0.2;            // 조각이 중심 구역 밖으로 더 보는 비율
 
@@ -122,10 +124,10 @@ export class Detector {
     this.out = null;
     // 워커에는 document 가 없다. 거기서는 OffscreenCanvas 로 같은 일을 한다.
     this.cv = typeof document !== "undefined"
-      ? document.createElement("canvas") : new OffscreenCanvas(INPUT, INPUT);
-    this.cv.width = INPUT; this.cv.height = INPUT;
+      ? document.createElement("canvas") : new OffscreenCanvas(INPUT_W, INPUT_H);
+    this.cv.width = INPUT_W; this.cv.height = INPUT_H;
     this.ctx = this.cv.getContext("2d", { willReadFrequently: true });
-    this.input = new Float32Array(3 * INPUT * INPUT);
+    this.input = new Float32Array(3 * INPUT_W * INPUT_H);
   }
 
   async load(onProgress, _retried = false) {
@@ -221,16 +223,16 @@ export class Detector {
   /* src 의 (sx,sy,sw,sh) 조각 하나를 640 에 레터박스로 넣고 추론한다.
    * 돌려주는 좌표는 조각이 아니라 원본 화면 기준이다. */
   async #infer(src, sx, sy, sw, sh, conf, pass) {
-    const r = Math.min(INPUT / sw, INPUT / sh);
+    const r = Math.min(INPUT_W / sw, INPUT_H / sh);
     const nw = Math.round(sw * r), nh = Math.round(sh * r);
-    const dx = ((INPUT - nw) / 2) | 0, dy = ((INPUT - nh) / 2) | 0;
+    const dx = ((INPUT_W - nw) / 2) | 0, dy = ((INPUT_H - nh) / 2) | 0;
 
     this.ctx.fillStyle = "#727272";                 // 114,114,114
-    this.ctx.fillRect(0, 0, INPUT, INPUT);
+    this.ctx.fillRect(0, 0, INPUT_W, INPUT_H);
     this.ctx.drawImage(src, sx, sy, sw, sh, dx, dy, nw, nh);
-    const px = this.ctx.getImageData(0, 0, INPUT, INPUT).data;
+    const px = this.ctx.getImageData(0, 0, INPUT_W, INPUT_H).data;
 
-    const n = INPUT * INPUT, f = this.input;
+    const n = INPUT_W * INPUT_H, f = this.input;
     for (let i = 0; i < n; i++) {
       f[i] = px[i * 4] / 255;                       // R
       f[n + i] = px[i * 4 + 1] / 255;               // G
@@ -240,7 +242,7 @@ export class Detector {
     const ort = self.ort;
     const name = this.session.inputNames[0];
     const out = await this.session.run(
-      { [name]: new ort.Tensor("float32", f, [1, 3, INPUT, INPUT]) });
+      { [name]: new ort.Tensor("float32", f, [1, 3, INPUT_H, INPUT_W]) });
     const cand = [];
     const put = (cx, cy, bw, bh, s) => cand.push({
       score: s, pass,

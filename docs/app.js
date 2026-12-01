@@ -3,8 +3,11 @@
  */
 import * as V from "./vision.js";
 import { Detector, modelCached } from "./detector.js";
-import { MjpegSplitter } from "./mjpeg.js";
+import { MjpegSplitter, jpegSize } from "./mjpeg.js";
 import { WorkerDetector } from "./detect-client.js";
+import { HeadTracker, KEEP } from "./tracker.js";
+import { LivePlayer, canDecode } from "./live.js";
+import { Broadcast, STREAM, cropRect, blackBars } from "./broadcast.js";
 import { hostDisplay, joinAsCamera, cameraUrl, drawQr, readCode } from "./link.js";
 
 const $ = (id) => document.getElementById(id);
@@ -35,8 +38,9 @@ const S = {
   heat: true, boxes: true, roi: null, areaM2: null, tiles: 1,
   hfov: 70, sigma: 0.75, tiers: V.DEFAULT_TIERS,
   hot: new V.HotspotFilter(), hotPx: new V.HotspotFilter(), lastBearing: null,
+  auto: new V.AutoPlane({ hfov: 70 }), track: new HeadTracker(), detQ: [], remote: false, detAt: 0,
   ground: new V.GroundPlane(), mem: new V.BearingMemory(), calib: null,
-  sync: true, detReady: false,
+  sync: false, detReady: false,
   level: new V.LevelFilter(8),
   alert: new V.AlertDebouncer(15, 0.6, 0.25, 4),
   mission: new V.Mission(),
@@ -90,6 +94,41 @@ async function listCams() {
       sel.appendChild(o);
     });
   } catch (_) { /* 권한 전에는 목록이 비어 있을 수 있다 */ }
+}
+
+const canDisplayShare = () =>
+  !!navigator.mediaDevices?.getDisplayMedia &&
+  !/Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+
+async function startScreenShare() {
+  if (!canDisplayShare()) {
+    return fail("이 브라우저는 화면 공유를 지원하지 않습니다. 폰 화면을 중계하려면 serve_web.py --camera 를 쓰세요.");
+  }
+  try {
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: { ideal: 24 } },
+      audio: false,
+    });
+    stopSrc();
+    S.stream = stream;
+    const track = stream.getVideoTracks()[0];
+    if (track) {
+      track.contentHint = "detail";
+      track.addEventListener("ended", () => {
+        if (S.stream === stream) $("btnSource").click();
+      });
+    }
+    const v = $("video");
+    v.srcObject = stream; v.loop = false;
+    await v.play();
+    S.srcLabel = track?.label || "화면 공유";
+    S.live = true;
+    $("camName").textContent = S.srcLabel;
+    begin();
+  } catch (e) {
+    if (e?.name === "NotAllowedError" || e?.name === "AbortError") return;
+    fail(`화면 공유를 열지 못했습니다 (${e.name}).`);
+  }
 }
 
 async function startCam() {
@@ -159,11 +198,10 @@ function fail(text) {
 
 /* 실행 중에만 보이는 조작 */
 function showRunControls(on) {
-  for (const id of ["btnSource", "btnDispatch", "vr1", "btnHeat", "btnBox",
+  const ids = S.viewer ? ["btnHeat", "btnBox", "btnCamFull"] : ["btnDispatch", "vr1", "btnHeat", "btnBox",
                     "btnRot", "btnCamFull", "btnSync", "areaIn", "btnGround",
-                    "gW", "gH", "tileSel", "everySel"]) {
-    $(id).hidden = !on;
-  }
+                    "gW", "gH", "tileSel", "everySel"];
+  for (const id of ids) $(id).hidden = !on;
 }
 
 /* 검출기를 만든다. 되도록 워커에서 — 화면 스레드를 비워 두어야 영상이 안 끊긴다.
@@ -193,7 +231,8 @@ function ensureDet(note) {
 }
 
 async function begin() {
-  if (!S.det) {
+  S.track.reset(); S.auto.reset(); S.detQ = []; S.view = null;
+  if (!S.det && !S.remote) {
     const cached = await modelCached();
     const sub = cached
       ? "저장해 둔 인식 모델을 불러옵니다."
@@ -210,8 +249,98 @@ async function begin() {
   $("msnEmpty").hidden = true;
   if (!S.running) {
     S.running = true; drawLoop(); detectLoop();
-    if (!S.areaM2) addLog("촬영 구역의 실제 넓이를 툴바에 넣으면 밀도가 정확해집니다");
   }
+}
+
+/* ── 드론 방송 (공개 페이지) ──
+ * 링크를 연 사람은 고를 것도 누를 것도 없다. 영상을 먼저 띄우고 검출은 준비되는
+ * 대로 붙인다. 검출을 못 돌리는 기기에서도 영상은 나온다. */
+const NET = { on: false, link: null, state: "", vt: 0, cbAt: 0, rx: null, boxed: null, boxAt: 0, note: "" };
+
+function netName() {
+  $("camName").textContent = "드론 카메라" + (NET.note ? ` · ${NET.note}` : "");
+}
+
+function netBlank() {                              // 옛 숫자를 지금 값처럼 두지 않는다
+  for (const id of ["rCount", "rArea", "rDens", "rPeak"]) $(id).textContent = "—";
+  $("lvTxt").textContent = "—"; $("lvTxt").style.color = "";
+  [...$("lvBar").children].forEach((el) => { el.style.background = T.edge; });
+  S.view = null; S.detReady = false; S.lastPeople = []; S.lastActive = false;
+  S.track.reset(); S.auto.reset(); S.mem.reset();
+}
+
+/* 모델은 방송이 있을 때만 새로 받는다(11 MB). 저장돼 있으면 미리 올려 둔다. */
+function netDetector() {
+  if (S.det) return;
+  ensureDet((t) => { NET.note = t; netName(); })
+    .then(() => { NET.note = ""; netName(); })
+    .catch((e) => { NET.note = "이 기기에서는 인원 분석을 할 수 없습니다"; netName(); addLog(`검출 준비 실패 · ${e.message}`); })
+    .finally(() => { S.detNote = null; });
+}
+
+function netCrop(v) {
+  const w = v.videoWidth, h = v.videoHeight, now = performance.now();
+  const key = `${w}x${h}`;
+  if (NET.boxKey !== key) { NET.boxKey = key; NET.boxed = null; NET.boxAt = 0; }
+  if (NET.boxed === null && w > h && now - NET.boxAt > 500) {
+    NET.boxAt = now;
+    const bw = 64, bh = Math.max(8, Math.round((64 * h) / w));
+    const c = Object.assign(document.createElement("canvas"), { width: bw, height: bh });
+    const g = c.getContext("2d", { willReadFrequently: true });
+    g.drawImage(v, 0, 0, bw, bh);
+    NET.boxed = blackBars(g.getImageData(0, 0, bw, bh).data, bw, bh);
+  }
+  return cropRect(w, h, NET.boxed === true);
+}
+
+const NET_MSG = {
+  connecting: ["드론 영상에 연결하는 중", "잠시만 기다려 주세요."],
+  waiting: ["방송 대기 중", "드론이 촬영을 시작하면 이 화면에 자동으로 나옵니다."],
+  lost: ["영상이 잠시 끊겼습니다", "자동으로 다시 연결하고 있습니다."],
+};
+function netState(st) {
+  const was = NET.state; NET.state = st;
+  if (st === "live") {
+    NET.vt = performance.now() / 1000;
+    stage(null); showRunControls(true);
+    $("tacEmpty").hidden = true; $("tacCv").hidden = false;
+    if (was !== "live") addLog(was === "lost" ? "영상 복구" : "드론 영상 시작", T.accent);
+    netDetector();
+    if (!S.running) { S.running = true; drawLoop(); detectLoop(); }
+    return;
+  }
+  if (was === "live") { addLog("영상 끊김"); netBlank(); }
+  const [a, b] = NET_MSG[st];
+  stage("msg", `<b>${a}</b><span>${b}</span>`);
+}
+
+function netTrack(track) {
+  const v = $("video");
+  v.removeAttribute("src"); v.loop = false; v.muted = true;
+  v.srcObject = new MediaStream([track]);
+  NET.cbAt = 0; NET.boxed = null; NET.boxKey = "";
+  // 재생을 막는 기기(아이폰 절전 모드 등)는 한 번 눌러야 한다
+  v.play().catch((e) => {
+    if (e?.name !== "NotAllowedError") return;
+    stage("msg", "<b>화면을 누르면 재생됩니다</b><span>이 기기가 자동 재생을 막고 있습니다.</span>");
+    $("stage").addEventListener("click", () => v.play().then(() => NET.state === "live" && stage(null)).catch(() => {}), { once: true });
+  });
+  if (v.requestVideoFrameCallback && !NET.rvfc) {
+    NET.rvfc = true;
+    const tick = () => { NET.vt = performance.now() / 1000; NET.cbAt = performance.now(); v.requestVideoFrameCallback(tick); };
+    v.requestVideoFrameCallback(tick);
+  }
+}
+
+function startNet() {
+  S.viewer = true; NET.on = true; S.live = true;
+  S.srcLabel = "드론 카메라";
+  S.hfov = STREAM.hfov; S.auto.hfov = STREAM.hfov;
+  document.body.classList.add("viewer");
+  netBlank(); netName();
+  modelCached().then((c) => c && netDetector()).catch(() => {});
+  NET.link = new Broadcast({ onState: netState, onTrack: netTrack, hidden: () => document.hidden,
+                             onStats: (s) => { NET.rx = s; } }).start();
 }
 
 /* ── 로그 ── */
@@ -233,54 +362,105 @@ function addLog(text, color) {
  * 그리기와 검출을 분리한다. 한 루프에서 await 로 묶으면 검출이 느린 만큼
  * 영상도 멈춰 버린다. 검출은 되는 대로 돌리고, 화면은 마지막 결과를 쓴다.
  */
+let panelAt = 0, drawnT = null;
 function drawLoop() {
+  const ms = performance.now(), now = ms / 1000;
+  if (PI.live?.wantVideo) {                        // 찍힌 간격대로 틀 장면을 고른다
+    const f = PI.live.frame(now);
+    if (f) { PI.frame = f; PI.lastAt = PI.live.lastAt; }
+  }
   const v = FS();
   if (S.running && fready(v) && fw(v)) {
-    const now = performance.now() / 1000;
-    if (S.lastT) S.fps = S.fps * 0.85 + (1 / Math.max(1e-3, now - S.lastT)) * 0.15;
-    S.lastT = now;
-    const src = uprightFrame(v);          // 다음 검출이 쓸 프레임은 계속 갱신한다
-    const r = S.view;
-    if (r) {
-      const shown = S.sync && S.detReady ? showCv : src;
-      drawView(shown, shown.width, shown.height, r.people, r.roi);
-      drawTac(r.pic);
-      drawTrend();
-      writePanels(r.roi, r.pic);
-    } else {
-      drawView(src, src.width, src.height, [], null);
+    const vt = shownTime(now);                     // 지금 화면에 뜨는 장면이 찍힌 시각
+    const fresh = vt !== drawnT;
+    if (S.remote) feedDets(vt);
+    if (fresh) {
+      if (S.lastT) S.fps = S.fps * 0.9 + (1 / Math.max(1e-3, now - S.lastT)) * 0.1;
+      S.lastT = now; drawnT = vt;
+      // 맥이 검출하고 돌릴 것도 없으면 옮겨 그릴 이유가 없다
+      const src = S.remote && S.rot % 360 === 0 ? v : uprightFrame(v);
+      const people = S.detReady ? S.track.at(vt) : [];
+      const hold = S.sync && !S.remote && S.detReady;
+      const shown = hold ? showCv : src;
+      drawView(shown, fw(shown), fh(shown), hold ? S.lastPeople : people, S.view?.roi || null);
+    }
+    if (S.view && ms - panelAt > 125) {            // 숫자와 지도는 초당 8번이면 충분하다
+      panelAt = ms;
+      drawTac(S.view.pic); drawTrend(); writePanels(S.view.roi, S.view.pic);
     }
   }
   requestAnimationFrame(drawLoop);
 }
 
+function shownTime(now) {
+  // 새 장면이 왔을 때만 그린다. 알림을 주지 않는 브라우저면 매번 그린다
+  if (NET.on) return performance.now() - NET.cbAt < 700 ? NET.vt : NET.state === "live" ? now : NET.vt;
+  if (PI.live?.wantVideo && PI.on) return PI.live.curT ?? now;
+  if (PI.on) return PI.lastAt / 1000;
+  return now;
+}
+
+/* 서버 검출을 화면 시각에 맞춰 추적기에 넣는다. 하나 앞선 것까지 넣어야 사이를 이을 수 있다. */
+function feedDets(vt) {
+  if (!PI.live.wantVideo) vt = Infinity;           // 영상과 시계가 달라 온 대로 쓴다
+  while (S.detQ.length && (S.track.t == null || S.track.t < vt)) {
+    const { t, o } = S.detQ.shift();
+    const preds = o.d.map(([x, y, w, h, score]) => ({ bbox: [x, y, w, h], score }));
+    S.srcW = o.w; S.srcH = o.h;
+    S.track.update(turn(preds, o.w, o.h), t);
+    S.detReady = true;
+    const now = performance.now() / 1000;
+    S.dps = S.detAt ? S.dps * 0.9 + 0.1 / Math.max(1e-3, now - S.detAt) : 0;
+    S.detAt = now;
+    if (now - (S.anaAt || 0) > 0.12) {
+      S.anaAt = now;
+      S.lastPeople = S.track.at(t);
+      const swap = S.rot % 180 !== 0;
+      analyse(swap ? o.h : o.w, swap ? o.w : o.h, now);
+    }
+  }
+}
+
+/* 서버는 카메라 원본 방향으로 검출한다. 화면을 돌려 보고 있으면 좌표도 돌린다. */
+function turn(preds, W, H) {
+  const r = ((S.rot % 360) + 360) % 360;
+  if (!r) return preds;
+  return preds.map(({ bbox: [x, y, w, h], score }) => ({ score, bbox:
+    r === 90 ? [H - y - h, x, h, w] : r === 180 ? [W - x - w, H - y - h, w, h] : [y, W - x - w, h, w] }));
+}
+
 async function detectLoop() {
   while (S.running) {
+    if (S.remote) { await sleep(300); continue; }
     const v = FS();
-    if (!fready(v) || !fw(v) || !srcCv.width) { await sleep(60); continue; }
-    const t0 = performance.now();
+    if (!S.det || !fready(v) || !fw(v) || !srcCv.width) { await sleep(60); continue; }
+    const t0 = performance.now(), vt = shownTime(t0 / 1000);
+    if (S.track.t === vt) { await sleep(8); continue; }       // 같은 장면을 두 번 보지 않는다
     if (detCv.width !== srcCv.width || detCv.height !== srcCv.height) {
       detCv.width = srcCv.width; detCv.height = srcCv.height;
     }
     detCtx.drawImage(srcCv, 0, 0);
     try {
-      const preds = await S.det.detect(detCv, { tiles: S.tiles });
-      S.lastPeople = preds.map((p) => ({
-        x: p.bbox[0] + p.bbox[2] / 2, y: p.bbox[1] + p.bbox[3],
-        boxH: p.bbox[3], bbox: p.bbox,
-      }));
+      const epoch = NET.state;
+      const preds = await S.det.detect(detCv, { tiles: S.tiles, conf: KEEP, iouThr: 0.5 });
+      if (NET.on && (epoch !== "live" || NET.state !== "live")) continue;   // 끊긴 장면의 결과는 버린다
+      S.track.update(preds, vt);
+      S.lastPeople = S.track.at(vt);
     } catch (_) { await sleep(120); continue; }
     const dt = (performance.now() - t0) / 1000;
     S.dps = S.dps ? S.dps * 0.8 + (1 / Math.max(1e-3, dt)) * 0.2 : 1 / dt;
 
     analyse(detCv.width, detCv.height, performance.now() / 1000);
-    if (showCv.width !== detCv.width || showCv.height !== detCv.height) {
-      showCv.width = detCv.width; showCv.height = detCv.height;
+    if (S.sync) {
+      if (showCv.width !== detCv.width || showCv.height !== detCv.height) {
+        showCv.width = detCv.width; showCv.height = detCv.height;
+      }
+      showCtx.drawImage(detCv, 0, 0);
     }
-    showCtx.drawImage(detCv, 0, 0);
     S.detReady = true;
-    if (S.every > 1) await sleep((S.every - 1) * 1000 / 30);
-    else await sleep(0);
+    // 초당 8번이면 충분하다. 추적기가 사이를 이으므로 더 돌려 봐야 뜨거워지기만 한다
+    const rest = Math.max(0, 1000 / 8 - dt * 1000, S.viewer && dt > 0.25 ? dt * 500 : 0) + (S.every - 1) * 33;
+    await sleep(rest);
   }
 }
 
@@ -294,8 +474,11 @@ function analyse(W, H, now) {
   const mPerPx = S.areaM2 ? Math.sqrt(S.areaM2 / V.polygonAreaPx(S.roi, W, H)) : null;
   // 지면 보정이 있으면 그걸 가장 먼저 쓴다. 비스듬히 내려다본 화면에서
   // 축척 하나로 퉁치면 가까운 쪽이 실제보다 한산하게 나온다.
-  const gp = S.ground.ok ? S.ground : null;
-  const field = V.densityField(people, S.sigma, mPerPx, gp);
+  // 보정이 없으면 머리 크기의 원근에서 카메라 각도와 높이를 풀어 쓴다.
+  S.auto.update(people, W, H, now);
+  if (S.auto.ok) S.auto.rescale(S.roi || [[0, 0], [W - 1, 0], [W - 1, H - 1], [0, H - 1]], S.areaM2);
+  const gp = S.ground.ok ? S.ground : S.auto.ok ? S.auto : null;
+  const field = V.densityField(people, S.sigma, gp ? null : mPerPx, gp, W, H);
   const roi = V.analyzeRoi(field, S.roi, W, H,
                            { tiers: S.tiers, areaM2: S.areaM2, ground: gp });
   roi.level = S.level.update(roi.level);
@@ -309,7 +492,8 @@ function analyse(W, H, now) {
   pic.hotspot = S.hot.update(pic.hotspot, now);
 
   const active = S.alert.update(roi.level >= 3, now);
-  S.mission.update(active && !S.lastActive, active, roi.count, pic.hotspot, now);
+  // 공개 화면은 보기만 한다. 모의 임무를 실제 기체 상태처럼 보이면 안 된다
+  if (!S.viewer) S.mission.update(active && !S.lastActive, active, roi.count, pic.hotspot, now);
   S.lastActive = active;
 
   push(S.peaks, roi.peakDensity); push(S.counts, roi.count);
@@ -327,7 +511,8 @@ function analyse(W, H, now) {
   }
   S.link?.report?.({ n: roi.count, peak: +roi.peakDensity.toFixed(2),
                      lv: V.levelTag(roi.level), msn: V.MISSION[S.mission.state] });
-  S.mPerPx = mPerPx; S.gp = gp;
+  S.mPerPx = gp ? null : mPerPx; S.gp = gp;
+  S.heatNew = true;
   S.view = { roi, pic, field, people };
 }
 
@@ -369,7 +554,7 @@ function calibClick(e) {
     addLog("가로와 세로를 미터로 넣어 주세요", T.warn || T.accent);
     S.calib.pts.pop(); calibHint(); return;
   }
-  const gp = V.GroundPlane.fromQuad(S.calib.pts, w, h);
+  const gp = V.GroundPlane.fromQuad(S.calib.pts, w, h).setCamera($("view").width, $("view").height);
   if (!gp.ok) {
     addLog("네 점이 사각형을 이루지 않습니다. 다시 찍어 주세요", T.warn || T.accent);
     S.calib.pts = []; calibHint(); return;
@@ -434,17 +619,19 @@ function autoOrient(vw, vh, phoneAngle) {
  * drawImage 는 양쪽을 그대로 받으므로 그리는 쪽은 바꿀 게 없다.
  */
 function FS() { return PI.on ? PI.frame : $("video"); }
-function fw(e) { return e ? (e.videoWidth || e.naturalWidth || e.width || 0) : 0; }
-function fh(e) { return e ? (e.videoHeight || e.naturalHeight || e.height || 0) : 0; }
+function fw(e) { return e ? (e.displayWidth || e.videoWidth || e.naturalWidth || e.width || 0) : 0; }
+function fh(e) { return e ? (e.displayHeight || e.videoHeight || e.naturalHeight || e.height || 0) : 0; }
 function fready(e) {
   if (!e) return false;
   // 기체 영상은 1.5 초 넘게 새 프레임이 없으면 '준비 안 됨' 으로 본다.
   // 멈춘 화면으로 검출을 계속 돌리면 임무 판단이 옛 장면에 묶인다.
+  if (NET.on) return NET.state === "live" && e.readyState >= 2;
   return PI.on ? performance.now() - PI.lastAt < 1500 : e.readyState >= 2;
 }
 
 function uprightFrame(v) {
-  const vw = fw(v), vh = fh(v);
+  const cut = NET.on ? netCrop(v) : null;             // 폰 화면에서 영상 자리만
+  const vw = cut ? cut[2] : fw(v), vh = cut ? cut[3] : fh(v);
   const rot = ((S.rot % 360) + 360) % 360;
   const swap = rot === 90 || rot === 270;
   const w = swap ? vh : vw, h = swap ? vw : vh;
@@ -452,7 +639,8 @@ function uprightFrame(v) {
   srcCtx.save();
   srcCtx.translate(w / 2, h / 2);
   srcCtx.rotate((rot * Math.PI) / 180);
-  srcCtx.drawImage(v, -vw / 2, -vh / 2);
+  if (cut) srcCtx.drawImage(v, cut[0], cut[1], vw, vh, -vw / 2, -vh / 2, vw, vh);
+  else srcCtx.drawImage(v, -vw / 2, -vh / 2);
   srcCtx.restore();
   return srcCv;
 }
@@ -464,7 +652,8 @@ function drawView(v, W, H, people, roi) {
   if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
   ctx.drawImage(v, 0, 0, W, H);
 
-  if (S.heat && people.length) {
+  if (S.heat && people.length && (S.heatNew || !heatCv.width)) {
+    S.heatNew = false;
     const ref = S.tiers[S.tiers.length - 1];
     const { heat, fw, fh } = V.densityRaster(people, S.sigma, W, H, 160, S.mPerPx, S.gp);
     if (heatCv.width !== fw || heatCv.height !== fh) { heatCv.width = fw; heatCv.height = fh; }
@@ -477,6 +666,9 @@ function drawView(v, W, H, people, roi) {
       img.data[i * 4 + 2] = LUT[k + 2]; img.data[i * 4 + 3] = Math.round(a * 0.78 * 255);
     }
     hx.putImageData(img, 0, 0);
+    S.heatOk = true;
+  }
+  if (S.heat && people.length && S.heatOk) {
     ctx.imageSmoothingEnabled = true;
     ctx.drawImage(heatCv, 0, 0, W, H);
   }
@@ -539,11 +731,14 @@ function drawView(v, W, H, people, roi) {
   const shown = `${W}×${H}`;
   $("camInfo").textContent =
     (raw && raw !== shown ? `${raw} → ${shown}` : shown)
-    + (PI.on
-      ? ` · 수신 ${PI.fps.toFixed(0)}fps · 버림 ${PI.dropped} · 재접속 ${PI.reconnects}`
-      : ` · 화면 ${S.fps.toFixed(0)}fps`)
+    + ` · 화면 ${S.fps.toFixed(0)}fps`
+    + (PI.on && PI.live?.wantVideo
+      ? ` · 지연 ${(PI.live.pace.latency * 1000).toFixed(0)}ms · 재접속 ${PI.live.reconnects}`
+      : NET.rx ? ` · 수신 ${NET.rx.fps.toFixed(0)}fps ${(NET.rx.kbps / 1000).toFixed(1)}Mbps${NET.rx.relay ? " 중계" : ""} · 재접속 ${NET.rx.reconnects}`
+      : PI.on ? ` · 수신 ${PI.fps.toFixed(0)}fps · 재접속 ${PI.reconnects}` : "")
     + ` · 검출 ${(S.dps || 0).toFixed(1)}/s`
-    + (S.det ? ` · ${S.det.backend}` : "");
+    + (S.remote ? " · 맥" : S.det ? ` · ${S.det.backend}` : "")
+    + (S.ground.ok ? " · 지면보정" : S.auto.ok ? ` · 자동보정 ${S.auto.sol.d}° ${S.auto.sol.hh.toFixed(1)}m` : "");
 }
 
 /* ── 전술 지도 ── */
@@ -799,6 +994,8 @@ $("btnGround").onclick = () => {
 };
 
 $("btnPhone").onclick = startPhoneLink;
+$("btnScreen").hidden = !canDisplayShare();
+$("btnScreen").onclick = startScreenShare;
 $("btnStart").onclick = startCam;
 function syncRotBtn() {
   $("btnRot").textContent = S.rot ? `회전 ${S.rot}°` : "회전";
@@ -830,7 +1027,7 @@ $("btnCopyUrl").onclick = async () => {
 /* ── 기체 카메라 (MJPEG) ──
  * 이 프로젝트의 영상 소스는 기체 카메라 하나다.
  *
- * 기체가 서빙한 페이지(http://actuator.local:8080)에서만 직접 받는다. GitHub
+ * 영상 서버가 서빙한 페이지(scripts/serve_web.py)에서만 직접 받는다. GitHub
  * Pages 는 https 라 브라우저가 http 영상을 혼합 콘텐츠로 막는다. 그래서 Pages
  * 에서 이 버튼을 누르면 기체 주소로 넘어간다. 주소 이동은 막히지 않는다.
  *
@@ -839,7 +1036,16 @@ $("btnCopyUrl").onclick = async () => {
  *   스트림을 직접 읽으면 밀릴 때 옛 프레임을 버리고 최신 한 장만 디코딩하며,
  *   끊기면 다시 붙고, 실제 수신 fps 를 잴 수 있다.
  */
-const PI_HOST = new URLSearchParams(location.search).get("pi") || "actuator.local:8080";
+/* 영상 서버 주소. 예전엔 actuator.local:8080 이 박혀 있었지만 영상 소스가
+ * 지상 노트북으로 옮겨가면서 고정 호스트명이 의미를 잃었다. ?pi=호스트:포트 로
+ * 주거나, 처음 한 번 물어보고 브라우저에 기억시킨다. */
+const PI_HOST_KEY = "shepherdron.videoHost";
+
+function piHost() {
+  const q = new URLSearchParams(location.search).get("pi");
+  if (q) { try { localStorage.setItem(PI_HOST_KEY, q); } catch (_) {} return q; }
+  try { return localStorage.getItem(PI_HOST_KEY) || ""; } catch (_) { return ""; }
+}
 const PI = { on: false, gen: 0, ctl: null, frame: null, lastAt: 0, connAt: 0, stale: false,
              got: 0, dropped: 0, reconnects: 0, fps: 0, t0: 0, n0: 0 };
 
@@ -860,13 +1066,24 @@ function piShow(bmp, gen) {
   }
 }
 
+/* 폰 화면을 통째로 보내면 검은 띠와 조작 단추가 같이 온다. 영상 자리만 잘라서 푼다.
+ * 여기서 자르면 맥은 중계만 하면 되고, 검출도 영상 화소만 본다. */
+function piBitmap(jpeg) {
+  const blob = new Blob([jpeg], { type: "image/jpeg" });
+  const z = PI.crop && jpegSize(jpeg);
+  if (!z || (PI.cropAspect && Math.abs(z[0] / z[1] / PI.cropAspect - 1) > 0.02)) return createImageBitmap(blob);
+  const [x, y, w, h] = PI.crop;
+  return createImageBitmap(blob, Math.round(x * z[0]), Math.round(y * z[1]),
+                           Math.round(w * z[0]), Math.round(h * z[1]));
+}
+
 async function piStream(gen) {
   // 디코딩은 한 번에 하나. 그동안 온 프레임은 최신 한 장만 남긴다.
   let busy = false, next = null;
   const decode = async (jpeg) => {
     busy = true;
     while (jpeg) {
-      try { piShow(await createImageBitmap(new Blob([jpeg], { type: "image/jpeg" })), gen); }
+      try { piShow(await piBitmap(jpeg), gen); }
       catch (_) { PI.dropped++; }
       jpeg = next; next = null;
     }
@@ -906,6 +1123,7 @@ setInterval(() => {
   if (!PI.on) return;
   const now = performance.now();
   const idle = now - PI.lastAt;                     // 마지막 프레임 이후
+  if (PI.live?.wantVideo) PI.lastAt = PI.live.lastAt;
   if (now - Math.max(PI.lastAt, PI.connAt) > 3000 && PI.ctl) PI.ctl.abort();
   const stale = S.running && idle > 1500;
   if (stale && !PI.stale) {
@@ -915,29 +1133,65 @@ setInterval(() => {
   } else if (!stale && PI.stale) {
     PI.stale = false;
     stage(null);
-    addLog(`기체 영상 복구 · 재접속 ${PI.reconnects}회`);
+    addLog(`기체 영상 복구 · 재접속 ${PI.live?.reconnects ?? PI.reconnects}회`);
   }
 }, 500);
 
 function stopPi() {
   if (!PI.on && !PI.frame) return;
   PI.on = false; PI.gen++; PI.stale = false;
+  if (PI.live) { PI.live.stop(); PI.live = null; PI.frame = null; }
+  S.remote = false;
   PI.ctl?.abort(); PI.ctl = null;
   PI.frame?.close?.(); PI.frame = null;
 }
 
 async function startPiCam() {
-  if (!(await piServed)) {                  // Pages 등에서는 기체 주소로 보낸다
-    location.href = `http://${PI_HOST}/`;
+  if (!(await piServed)) {                  // Pages 등에서는 영상 서버로 보낸다
+    let h = piHost();
+    if (!h) {
+      h = prompt("영상 서버 주소를 입력하세요 (예: 192.168.0.10:8080)\n" +
+                 "노트북에서 scripts/serve_web.py (--t10 또는 --camera) 를 띄운 주소입니다.", "");
+      if (!h) return;
+      h = h.trim();
+      try { localStorage.setItem(PI_HOST_KEY, h); } catch (_) {}
+    }
+    location.href = `http://${h.replace(/^https?:\/\//, "").replace(/\/+$/, "")}/`;
     return;
   }
   stopSrc(); S.link?.stop?.(); S.link = null;
+  if (await startLive()) return;
   Object.assign(PI, { on: true, gen: PI.gen + 1, frame: null, lastAt: performance.now(), connAt: 0,
                       got: 0, dropped: 0, reconnects: 0, fps: 0, t0: 0, n0: 0 });
   piStream(PI.gen);
   S.srcLabel = "기체 카메라"; S.live = true;
   $("camName").textContent = "기체 카메라";
   begin();
+}
+/* 새 전송(/live). 서버가 검출까지 하면 모델도 추론도 필요 없다.
+ * WebCodecs 가 없거나 http 로 연 화면이면 영상은 MJPEG, 검출 결과만 /live 로 받는다. */
+async function startLive() {
+  const st = await fetch("/api/state", { cache: "no-store" }).then((r) => r.json()).catch(() => null);
+  PI.crop = Array.isArray(st?.crop) ? st.crop : null;
+  PI.cropAspect = st?.cropAspect || 0;
+  if (st?.hfov) { S.hfov = st.hfov; S.auto.hfov = st.hfov; }
+  if (!st?.live) return false;
+  const video = canDecode();
+  S.remote = !!st.detect; S.hfov = st.hfov || S.hfov; S.auto.hfov = S.hfov;
+  Object.assign(PI, { on: true, gen: PI.gen + 1, frame: null, lastAt: performance.now(), connAt: performance.now(),
+                      got: 0, dropped: 0, reconnects: 0, fps: 0, t0: 0, n0: 0 });
+  if (video || S.remote) {
+    PI.live = new LivePlayer({ video, onDets: (t, o) => {
+      S.detQ.push({ t, o });
+      if (S.detQ.length > 120) S.detQ.shift();
+    } }).start();
+  }
+  if (!video) piStream(PI.gen);
+  S.srcLabel = "기체 카메라"; S.live = true;
+  $("camName").textContent = "기체 카메라";
+  addLog(video ? "H.264 직접 재생" : "MJPEG 재생 · https 나 localhost 로 열면 더 부드럽습니다");
+  begin();
+  return true;
 }
 $("btnPi").onclick = startPiCam;
 
@@ -969,6 +1223,7 @@ $("camSel").onchange = () => { if (S.stream) startCam(); };
 addEventListener("keydown", (e) => {
   if (e.target.tagName === "SELECT") return;
   const k = e.key.toLowerCase();
+  if (S.viewer && !"hbfc".includes(k)) return;
   if (k === "m") $("btnDispatch").click();
   else if (k === "h") $("btnHeat").click();
   else if (k === "b") $("btnBox").click();
@@ -990,23 +1245,34 @@ async function runCameraMode(code) {
   $("camCode").textContent = code;
   const stat = $("camStat"), prev = $("camPrev");
   const set = (t, cls = "") => { stat.textContent = t; stat.className = "camStat " + cls; };
-  let facing = "environment", stream = null, link = null, beat = 0;
+  let facing = "environment", stream = null, link = null, beat = 0, sharing = false;
+  $("camShare").hidden = !canDisplayShare();
 
-  async function open() {
+  async function open(asScreen = false) {
     try {
+      set(asScreen ? "화면 공유 고르는 중" : "카메라 여는 중");
+      const next = asScreen
+        ? await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 24 } }, audio: false })
+        : await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: facing },
+              width: { ideal: 1280 }, height: { ideal: 720 },
+              frameRate: { ideal: 24 },
+            },
+            audio: false,
+          });
       stream?.getTracks().forEach((t) => t.stop());
-      set("카메라 여는 중");
-      // 가로 16:9 로 달라고 한다. 폰을 가로로 들면 PC 화면을 꽉 채운다.
-      // aspectRatio 를 걸면 폰이 센서 방향 기준으로 해석해 세로 16:9(540x960)
-      // 같은 결과가 나온다. 크기만 요청하고 방향은 받는 쪽에서 세운다.
-      stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: facing },
-          width: { ideal: 1280 }, height: { ideal: 720 },
-          frameRate: { ideal: 24 },
-        },
-        audio: false,
-      });
+      stream = next;
+      sharing = asScreen;
+      $("camFlip").hidden = sharing;
+      $("camShare").textContent = sharing ? "카메라로" : "화면 공유";
+      if (sharing) {
+        const vt = stream.getVideoTracks()[0];
+        if (vt) {
+          vt.contentHint = "detail";
+          vt.addEventListener("ended", () => { if (sharing) open(false); });
+        }
+      }
       prev.srcObject = stream;
       await prev.play().catch(() => {});
       watchOrientation(prev, stream);
@@ -1027,7 +1293,8 @@ async function runCameraMode(code) {
       });
       try { await navigator.wakeLock?.request("screen"); } catch (_) {}
     } catch (e) {
-      set(`카메라를 열지 못했습니다 (${e.name}). 권한을 허용한 뒤 새로고침하세요.`, "err");
+      if (asScreen && (e?.name === "NotAllowedError" || e?.name === "AbortError")) return;
+      set(`${asScreen ? "화면 공유" : "카메라"}를 열지 못했습니다 (${e.name}). 권한을 허용한 뒤 새로고침하세요.`, "err");
     }
   }
   /* 세로로 들고 있으면 PC 쪽에 세로 영상이 가서 양옆이 비어 보인다. */
@@ -1036,8 +1303,8 @@ async function runCameraMode(code) {
       const w = video.videoWidth, h = video.videoHeight;
       if (!w || !h) return;
       // 센서 방향은 WebRTC 로 넘어가지 않는다. 각도를 직접 보내 화면 쪽에서 세운다.
-      const ang = (screen.orientation?.angle ?? window.orientation ?? 0) | 0;
-      $("rotHint").classList.toggle("on", h > w && ang % 180 === 0);
+      const ang = sharing ? 0 : ((screen.orientation?.angle ?? window.orientation ?? 0) | 0);
+      $("rotHint").classList.toggle("on", !sharing && h > w && ang % 180 === 0);
       link?.send?.({ rot: ang, w, h });
     };
     video.addEventListener("loadedmetadata", check);
@@ -1049,7 +1316,8 @@ async function runCameraMode(code) {
     check();
   }
 
-  $("camFlip").onclick = () => { facing = facing === "environment" ? "user" : "environment"; open(); };
+  $("camFlip").onclick = () => { facing = facing === "environment" ? "user" : "environment"; open(false); };
+  $("camShare").onclick = () => open(!sharing);
   $("camStop").onclick = () => {
     clearInterval(beat);
     link?.stop?.(); stream?.getTracks().forEach((t) => t.stop());
@@ -1065,16 +1333,14 @@ else listCams();
 /* 링크를 열면 바로 기체 영상이 뜨게 한다.
  * 기체가 서빙한 페이지면 소스 고르는 화면 없이 시작한다. 폰·이 기기 카메라는
  * http 에서 어차피 열리지 않으므로 숨긴다. 영상 파일은 리허설용으로 남긴다. */
+/* 소스는 드론 카메라 하나다. 다른 선택지는 보이지 않는다. */
 if (!camCode) {
+  for (const id of ["btnPhone", "btnScreen", "btnStart", "btnFile"]) { const b = $(id); if (b) b.hidden = true; }
   piServed.then((ok) => {
     if (ok) {
-      $("btnPhone").hidden = true; $("btnStart").hidden = true;
       if (!S.running) startPiCam();
     } else {
-      $("btnPi").querySelector("span").textContent =
-        `같은 Wi-Fi 에서 기체 페이지(${PI_HOST})로 엽니다`;
-      // 모델이 저장돼 있으면 미리 올려 둔다. 처음 방문이면 고를 때까지 받지 않는다.
-      modelCached().then((c) => c && ensureDet().catch(() => {}));
+      startNet();                                  // 공개 페이지 : 드론 방송을 바로 받는다
     }
   });
 }

@@ -46,7 +46,7 @@ export class GroundPlane {
 
   /* imgQuad : 좌상 → 우상 → 우하 → 좌하 순서의 화면 좌표 네 개.
    * 내려다보는 화면은 위쪽이 먼 쪽이므로 그 변을 Y = heightM 에 둔다. */
-  static fromQuad(imgQuad, widthM, heightM) {
+  static fromQuad(imgQuad, widthM, heightM, srcW = 0, srcH = 0) {
     if (!imgQuad || imgQuad.length !== 4 || !(widthM > 0) || !(heightM > 0)) return new GroundPlane();
     const h = solveHomography(imgQuad, [[0, heightM], [widthM, heightM], [widthM, 0], [0, 0]]);
     return h ? new GroundPlane(h, widthM, heightM) : new GroundPlane();
@@ -60,6 +60,57 @@ export class GroundPlane {
     return [(h[0] * x + h[1] * y + h[2]) / w, (h[3] * x + h[4] * y + h[5]) / w];
   }
 
+  /* ── 머리를 바닥으로 내린다 ──
+   * 보정 사각형은 바닥이고 검출은 머리다. 머리 광선을 그대로 바닥에 닿게 하면
+   * 카메라에서 먼 쪽으로 밀리면서 사람 사이가 벌어진다. 고도 3.4 m 에서 진짜
+   * 4명/㎡ 가 1.4 로 나왔다. 카메라 높이 C 를 알면 (C - 머리높이)/C 로 되돌린다. */
+  static HEAD_Z = 1.5;
+  #solveCamera(srcW, srcH) {
+    const M = invert3(this.h);
+    if (!M || !srcW || !srcH) return null;
+    let best = null;
+    for (let deg = 35; deg <= 120; deg += 0.5) {       // 화각을 몰라도 직교 조건으로 찾는다
+      const f = focalPx(srcW, deg), cx = srcW / 2, cy = srcH / 2;
+      const col = (k) => [(M[k] - cx * M[6 + k]) / f, (M[3 + k] - cy * M[6 + k]) / f, M[6 + k]];
+      const a = col(0), b = col(1), t = col(2);
+      const na = Math.hypot(...a), nb = Math.hypot(...b);
+      const err = Math.abs(dot3(a, b)) / (na * nb) + Math.abs(Math.log(na / nb));
+      if (best && err >= best.err) continue;
+      let l = 2 / (na + nb);
+      if (t[2] < 0) l = -l;                            // 평면은 카메라 앞에 있다
+      const r1 = a.map((v) => v * l), r2 = b.map((v) => v * l), T = t.map((v) => v * l);
+      const r3 = [r1[1] * r2[2] - r1[2] * r2[1], r1[2] * r2[0] - r1[0] * r2[2], r1[0] * r2[1] - r1[1] * r2[0]];
+      best = { err, x: -dot3(r1, T), y: -dot3(r2, T), z: Math.abs(dot3(r3, T)) };
+    }
+    return best && best.err < 0.25 && best.z > GroundPlane.HEAD_Z + 0.4 && best.z < 60 ? best : null;
+  }
+  setCamera(srcW, srcH) { this.cam = this.#solveCamera(srcW, srcH); this._cache = null; return this; }
+
+  headToGround(x, y) {
+    const q = this.toGround(x, y), c = this.cam;
+    if (!q || !c) return q;
+    const k = (c.z - GroundPlane.HEAD_Z) / c.z;
+    return [c.x + (q[0] - c.x) * k, c.y + (q[1] - c.y) * k];
+  }
+  headToImage(X, Y) {
+    const c = this.cam;
+    if (c) {
+      const k = c.z / (c.z - GroundPlane.HEAD_Z);
+      X = c.x + (X - c.x) * k; Y = c.y + (Y - c.y) * k;
+    }
+    const M = this._inv ||= invert3(this.h);
+    const w = M[6] * X + M[7] * Y + M[8];
+    return Math.abs(w) < 1e-9 ? null : [(M[0] * X + M[1] * Y + M[2]) / w, (M[3] * X + M[4] * Y + M[5]) / w];
+  }
+  /* 카메라 발밑을 원점, 보정 구역 쪽을 전방으로 본 좌표 */
+  relative([X, Y]) {
+    const c = this.cam;
+    if (!c) return null;
+    const dx = this.widthM / 2 - c.x, dy = this.heightM / 2 - c.y, n = Math.hypot(dx, dy) || 1;
+    const fx = dx / n, fy = dy / n, x = X - c.x, y = Y - c.y;
+    return { right: x * fy - y * fx, forward: x * fx + y * fy };
+  }
+
   /* 호모그래피는 직선을 직선으로 보내므로 꼭짓점만 옮겨 신발끈으로 재면 된다. */
   areaM2(poly) {
     if (!this.h || !poly || poly.length < 3) return null;
@@ -71,6 +122,125 @@ export class GroundPlane {
     return Math.abs(a) / 2;
   }
 }
+
+const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+function invert3(m) {
+  const [a, b, c, d, e, f, g, h, i0] = m, i = i0 ?? 1;
+  const A = e * i - f * h, B = f * g - d * i, C = d * h - e * g, D = a * A + b * B + c * C;
+  if (Math.abs(D) < 1e-12) return null;
+  return [A / D, (c * h - b * i) / D, (b * f - c * e) / D,
+          B / D, (a * i - c * g) / D, (c * d - a * f) / D,
+          C / D, (b * g - a * h) / D, (a * e - b * d) / D];
+}
+
+/* ───────────────── 자동 원근 보정 ─────────────────
+ * 아무것도 재지 않아도 머리 크기가 화면 위아래로 달라지는 모양에서 카메라의
+ * 하향각과 머리면까지의 높이가 나온다. 평면 위 같은 크기의 물체는 겉보기 크기가
+ * 화면 y 에 직선으로 변하고(소실선에서 0), 그 기울기와 절편이 두 값을 정한다.
+ *
+ * 왜 필요한가
+ *   머리 크기만으로 거리를 재면 화면 세로 방향의 축약(sin 하향각)을 놓친다.
+ *   30도에서 진짜 4명/㎡ 가 9.2, 최대값은 15.8 로 나왔다.
+ *
+ * 한 장으로는 흔들리므로 최근 몇 초의 머리를 모아 푼다. 크기 차이가 작아 각도를
+ * 못 가르는 장면에서는 카메라를 45도로 다는 우리 기체의 사전값이 잡아 준다. */
+export class AutoPlane {
+  constructor({ hfov = 70, pitchDeg = null, priorDeg = 45, priorSd = 12, windowS = 12 } = {}) {
+    Object.assign(this, { hfov, pitchDeg, priorDeg, priorSd, windowS });
+    this.reset();
+  }
+  reset() { this.buf = []; this.sol = null; this._at = -1e9; this._cache = null; this.k = 1; }
+  get ok() { return this.sol != null; }
+
+  update(people, W, H, t) {
+    if (this.W !== W || this.H !== H) { this.reset(); this.W = W; this.H = H; }
+    for (const p of people) {
+      const [bx, by, bw, bh] = p.bbox;
+      // 화면 끝에 잘린 머리는 크기를 못 믿는다
+      if (by < 2 || by + bh > H - 2 || bx < 2 || bx + bw > W - 2 || bh < 6) continue;
+      this.buf.push([t, by + bh / 2, bh]);
+    }
+    while (this.buf.length && (this.buf[0][0] < t - this.windowS || this.buf.length > 4000)) this.buf.shift();
+    if (t - this._at > 0.5) { this._at = t; this.#fit(); }
+    return this;
+  }
+
+  #fit() {
+    const n = this.buf.length;
+    if (n < 3) return;
+    const step = Math.max(1, Math.floor(n / 400)), S = [];
+    for (let i = 0; i < n; i += step) S.push(this.buf[i]);
+    const f = focalPx(this.W, this.hfov), cy = this.H / 2, SD = 0.16;
+    const neff = Math.min(S.length, 160) / S.length;
+    let best = null;
+    const lo = this.pitchDeg ?? 12, hi = this.pitchDeg ?? 88;
+    for (let d = lo; d <= hi; d += 1) {
+      const p = (d * Math.PI) / 180, sp = Math.sin(p), cp = Math.cos(p);
+      const app = f * headSpan(p), L = [];
+      let bad = 0;
+      for (const [, y, h] of S) {
+        const q = sp + ((y - cy) / f) * cp;
+        if (q < 0.05) { bad++; continue; }              // 지평선 위에 머리가 있을 수 없다
+        L.push(Math.log((app * q) / h));
+      }
+      if (L.length < 3) continue;
+      L.sort((a, b) => a - b);
+      const m = L[L.length >> 1];
+      let c = bad * 4;
+      for (const v of L) { const r = Math.abs(v - m) / SD; c += r < 1.5 ? r * r / 2 : 1.5 * (r - 0.75); }
+      c = c * neff + ((d - this.priorDeg) / this.priorSd) ** 2 / 2;
+      if (!best || c < best.c) best = { c, d, hh: Math.exp(m), sp, cp, f, cy, cx: this.W / 2 };
+    }
+    if (best) { this.sol = best; this._cache = null; }
+  }
+
+  /* 면적을 아는 구역이 있으면 그 값에 맞춰 축척을 바로잡는다. */
+  rescale(poly, areaM2) {
+    this.k = 1;
+    const a = areaM2 ? this.areaM2(poly) : null;
+    if (a) this.k = Math.min(2, Math.max(0.5, Math.sqrt(areaM2 / a)));
+    this._cache = null;
+  }
+  headToGround(x, y) {
+    const s = this.sol, v = (y - s.cy) / s.f, q = s.sp + v * s.cp;
+    if (q < 0.06) return null;
+    const z = (s.hh / q) * this.k;
+    return [((x - s.cx) / s.f) * z, z * (s.cp - v * s.sp)];
+  }
+  headToImage(X, Y) {
+    const s = this.sol, hh = s.hh * this.k, z = Y * s.cp + hh * s.sp;
+    return z < 0.05 ? null : [s.cx + (s.f * X) / z, s.cy + (s.f * (hh * s.cp - Y * s.sp)) / z];
+  }
+  relative([X, Y]) { return { right: X, forward: Y }; }
+  areaM2(poly) {
+    if (!this.ok || !poly || poly.length < 3) return null;
+    const g = [];
+    for (const [x, y] of poly) { const q = this.headToGround(x, y); if (!q) return null; g.push(q); }
+    let a = 0;
+    for (let i = 0, j = g.length - 1; i < g.length; j = i++) a += g[j][0] * g[i][1] - g[i][0] * g[j][1];
+    return Math.abs(a) / 2;
+  }
+}
+
+/* 기울여 본 머리의 겉보기 세로 길이(m). 세로 0.23 · 앞뒤 0.19 의 타원체. */
+const headSpan = (p) => Math.hypot(HEAD_H_M * Math.cos(p), 0.19 * Math.sin(p));
+
+/* 커널이 화면 밖으로 나간 몫. 가장자리 사람은 이웃의 절반이 안 보여 낮게 나온다. */
+const EDGE = [];
+for (const r of [0.45, 1.0, 1.55]) for (let k = 0; k < 8; k++) {
+  const a = ((k + (r > 0.5 && r < 1.5 ? 0.5 : 0)) * Math.PI) / 4;
+  EDGE.push([r * Math.cos(a), r * Math.sin(a), Math.exp(-r * r / 2) * r * 0.55]);
+}
+function visibleShare(plane, X, Y, sigmaM, W, H) {
+  let a = 0, b = 0;
+  for (const [dx, dy, w] of EDGE) {
+    const q = plane.headToImage(X + dx * sigmaM, Y + dy * sigmaM);
+    b += w;
+    if (q && q[0] >= 0 && q[0] < W && q[1] >= 0 && q[1] < H) a += w;
+  }
+  return Math.max(0.4, a / b);
+}
+const headY = (p) => (p.bbox ? p.bbox[1] + p.bbox[3] / 2 : p.y - p.boxH / 2);
 
 /* 네 점 대응이면 호모그래피는 8 x 8 일차연립이다. 가우스 소거로 바로 푼다. */
 function solveHomography(src, dst) {
@@ -103,19 +273,23 @@ function solveHomography(src, dst) {
  * (가장 정확하다), mPerPx 가 있으면 화면 전체에 그 값을 쓰고, 둘 다 없으면
  * 머리 세로 0.23 m 로 박스 높이에서 그 지점의 축척을 되짚는다.
  */
-export function densityField(people, sigmaM = 0.75, mPerPx = null, ground = null) {
+export function densityField(people, sigmaM = 0.75, mPerPx = null, ground = null, srcW = 0, srcH = 0) {
   const n = people.length;
   const out = { perPerson: [], peak: 0, peakIndex: -1, mean: 0, sigmaM };
   if (!n) return out;
 
   const gp = ground && ground.ok ? ground : null;
-  const gxy = gp ? people.map((p) => gp.toGround(p.x, p.y)) : null;
+  const gxy = gp ? people.map((p) => gp.headToGround(p.x, headY(p))) : null;
   const scales = people.map((p) => mPerPx ?? HEAD_H_M / Math.max(1, p.boxH));
   const inv = 1 / (2 * Math.PI * sigmaM * sigmaM);
   const two = 2 * sigmaM * sigmaM;
 
   for (let i = 0; i < n; i++) {
     let total = 0;
+    if (gxy && !gxy[i]) {                 // 지평선 근처라 위치를 모른다. 세되 밀도엔 넣지 않는다
+      out.perPerson.push({ x: people[i].x, y: people[i].y, density: 0, scale: scales[i], ground: null });
+      continue;
+    }
     for (let j = 0; j < n; j++) {
       let dM;
       if (i === j) dM = 0;
@@ -129,6 +303,7 @@ export function densityField(people, sigmaM = 0.75, mPerPx = null, ground = null
       }
       total += inv * Math.exp(-(dM * dM) / two);
     }
+    if (gxy && srcW) total /= visibleShare(gp, gxy[i][0], gxy[i][1], sigmaM, srcW, srcH);
     out.perPerson.push({ x: people[i].x, y: people[i].y, density: total,
                          scale: scales[i], ground: gxy ? gxy[i] : null });
     out.mean += total;
@@ -177,7 +352,7 @@ export function densityRaster(people, sigmaM, srcW, srcH, fieldW = 160, mPerPx =
 function groundRaster(people, sigmaM, srcW, srcH, fw, fh, gp) {
   const heat = new Float32Array(fw * fh);
   const g = [];
-  for (const p of people) { const q = gp.toGround(p.x, p.y); if (q) g.push(q); }
+  for (const p of people) { const q = gp.headToGround(p.x, headY(p)); if (q) g.push(q); }
   if (!g.length) return { heat, fw, fh };
 
   const pad = 3 * sigmaM;
@@ -212,7 +387,7 @@ function groundRaster(people, sigmaM, srcW, srcH, fw, fh, gp) {
     const map = new Float64Array(fw * fh * 2);
     for (let y = 0; y < fh; y++)
       for (let x = 0; x < fw; x++) {
-        const q = gp.toGround(((x + 0.5) * srcW) / fw, ((y + 0.5) * srcH) / fh);
+        const q = gp.headToGround(((x + 0.5) * srcW) / fw, ((y + 0.5) * srcH) / fh);
         const k = (y * fw + x) * 2;
         map[k] = q ? q[0] : NaN; map[k + 1] = q ? q[1] : NaN;
       }
@@ -288,13 +463,23 @@ export function analyzeRoi(field, poly, srcW, srcH, opts = {}) {
   // 면적의 출처는 셋이다. 직접 입력 > 지면 보정 > 머리 크기 추정 순으로 믿는다.
   const fromGround = opts.areaM2 == null && opts.ground && opts.ground.ok
     ? opts.ground.areaM2(polygon) : null;
-  const areaGiven = opts.areaM2 != null || fromGround != null;
+  const areaGiven = opts.areaM2 != null || (fromGround != null && !opts.ground.sol);
   const area = opts.areaM2 != null ? opts.areaM2
     : (fromGround != null ? fromGround : estimateAreaM2(polygon, field.perPerson, srcW, srcH));
   // 영상 위 표시도 한 사람의 최댓값이 아니라 무리의 무게중심을 쓴다.
   // 비슷한 점이 수십 개라 최댓값만 고르면 표시가 옆 사람으로 옮겨 다닌다.
   let peak = 0;
-  for (const p of inside) if (p.density > peak) peak = p.density;
+  let top = null;
+  for (const p of inside) if (p.density > peak) { peak = p.density; top = p; }
+  // 최댓값 하나는 사람이 많을수록 우연히 커진다(1천 명이면 1.5배). 그 둘레를 함께 본다.
+  if (top?.ground) {
+    let s = 0, n = 0;
+    for (const p of inside) {
+      if (!p.ground || Math.hypot(p.ground[0] - top.ground[0], p.ground[1] - top.ground[1]) > field.sigmaM * 1.5) continue;
+      s += p.density; n++;
+    }
+    if (n >= 3) peak = s / n;
+  }
   let peakPoint = null;
   if (peak > 0) {
     const cut = peak * 0.8;
@@ -324,6 +509,13 @@ export function project(people, srcW, hfovDeg, mPerPx = null, ground = null) {
   // 지면 보정이 있으면 원근이 이미 풀려 있다. 보정 사각형의 가까운 변이
   // 화각을 꽉 채우는 거리에 카메라가 있다고 보고 전방 거리를 잰다 —
   // 그래야 inView 의 부채꼴이 보정 구역과 어긋나지 않는다.
+  if (ground && ground.ok && ground.relative && (ground.cam || ground.sol)) {
+    return people.map((p) => {
+      const q = ground.headToGround(p.x, headY(p));
+      const r = q && ground.relative(q);
+      return r ? { right: r.right, forward: Math.max(0.3, r.forward) } : { right: 0, forward: 0.3 };
+    });
+  }
   if (ground && ground.ok) {
     const off = (ground.widthM / 2) / Math.tan((hfovDeg * Math.PI) / 180 / 2);
     return people.map((p) => {

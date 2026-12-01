@@ -43,7 +43,7 @@ body{margin:0;background:var(--page);color:var(--ink);font-family:var(--sans);
   -webkit-font-smoothing:antialiased;overflow:hidden}
 button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;letter-spacing:inherit}
 .num{font-variant-numeric:tabular-nums;font-feature-settings:"tnum" 1}
-#app{height:100%;display:grid;grid-template-rows:auto 1fr}
+#app{height:100%;display:grid;grid-template-rows:auto minmax(0,1fr);grid-template-columns:minmax(0,1fr)}
 
 /* 상단 */
 #top{display:flex;align-items:center;gap:10px;padding:0 16px;height:52px;
@@ -52,7 +52,7 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;letter
 #top h1{margin:0;font-size:14.5px;font-weight:700;letter-spacing:.02em;white-space:nowrap}
 #top .tag{font-size:13px;color:var(--ink3);white-space:nowrap;overflow:hidden;
   text-overflow:ellipsis;min-width:0}
-#bar{margin-left:auto;display:flex;align-items:center;gap:4px;flex:0 0 auto}
+#bar{margin-left:auto;display:flex;align-items:center;gap:4px;flex:0 1 auto;min-width:0;overflow-x:auto}
 .tb{padding:6px 11px;font-size:13px;color:var(--ink2);border-radius:6px;white-space:nowrap}
 .tb:hover{background:var(--hover);color:var(--ink)}
 .tb[aria-pressed="true"]{background:var(--hover);color:var(--ink);font-weight:500}
@@ -81,6 +81,21 @@ select,#areaIn,#gW,#gH{background:var(--card);border:1px solid var(--edge);color
 .hd .n{font-size:13px;font-weight:600;color:var(--ink)}
 .hd .r{margin-left:auto;font-size:12px;color:var(--ink3)}
 .empty{padding:26px 16px;font-size:12.5px;color:var(--ink3);text-align:center}
+
+#right{overflow-y:auto}
+#right>.card{flex-shrink:0}
+/* 구동부 (조종자 화면에만) */
+#act{flex:0 0 auto}
+.actBody{padding:10px 14px 12px;display:flex;flex-direction:column;gap:6px}
+.actRow{display:grid;grid-template-columns:46px 1fr 76px 76px;gap:6px;align-items:center;font-size:13px}
+.actRow i{font-style:normal;color:var(--ink3);font-size:12.5px}
+.actRow button,#actStop{padding:8px 0;border:1px solid var(--edge);border-radius:6px;font-size:13px}
+.actRow button:hover:enabled{background:var(--hover)}
+.actRow button:disabled{color:var(--ink3);opacity:.5;cursor:default}
+#actStop{margin-top:2px;font-weight:600}
+#actStop.on{background:#B3261E;border-color:#B3261E;color:#fff}
+.actRow button:focus-visible,#actStop:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+#actNote{font-size:12px;color:var(--ink3);min-height:18px}
 
 #stage{position:relative;flex:1 1 auto;min-height:0;background:var(--video);
   border-radius:0 0 7px 7px;display:flex;align-items:center;justify-content:center;
@@ -214,6 +229,8 @@ select,#areaIn,#gW,#gH{background:var(--card);border:1px solid var(--edge);color
   #logList{max-height:200px}
   #top .tag{display:none}
 }
+body.viewer #video{display:block;position:absolute;width:2px;height:2px;opacity:.01;pointer-events:none}
+body.viewer #msn,body.viewer #stageHint{display:none}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
@@ -234,7 +251,7 @@ select,#areaIn,#gW,#gH{background:var(--card);border:1px solid var(--edge);color
       <span class="vr" id="vr1" hidden></span>
       <button class="tb" id="btnHeat" type="button" aria-pressed="true" hidden title="h">밀집도</button>
       <button class="tb" id="btnBox" type="button" aria-pressed="true" hidden title="b">검출</button>
-      <button class="tb" id="btnSync" type="button" aria-pressed="true" hidden title="s — 검출한 프레임을 그대로 보여 준다. 끄면 영상은 매끄럽지만 박스가 뒤따른다">프레임 맞춤</button>
+      <button class="tb" id="btnSync" type="button" aria-pressed="false" hidden title="s — 검출한 프레임을 그대로 보여 준다. 끄면 영상은 매끄럽지만 박스가 뒤따른다">프레임 맞춤</button>
       <button class="tb" id="btnRot" type="button" hidden title="r — 영상이 누워 있을 때">회전</button>
       <button class="tb" id="btnCamFull" type="button" hidden title="c">카메라 크게</button>
       <button class="tb" id="btnFull" type="button" title="f">창 전체화면</button>
@@ -272,19 +289,21 @@ select,#areaIn,#gW,#gH{background:var(--card);border:1px solid var(--edge);color
           <canvas id="view"></canvas>
           <div id="calibHint" hidden></div>
 
-          <div class="ov" id="start">
+          <div class="ov" id="start" hidden>
             <div class="box">
               <h2>영상 소스</h2>
               <p class="sub">무엇으로 찍을지 고르세요.</p>
               <div class="pick">
                 <button type="button" id="btnPhone">
                   <b>폰을 카메라로</b><span>이 화면은 그대로 두고 폰이 찍습니다</span></button>
+                <button type="button" id="btnScreen" hidden>
+                  <b>화면 공유 (창·미러링)</b><span>폰 미러링이나 T10 앱 창을 바로 가져옵니다</span></button>
                 <button type="button" id="btnStart">
                   <b>이 기기 카메라</b><span>지금 보고 있는 기기로 찍습니다</span></button>
                 <button type="button" id="btnFile">
                   <b>영상 파일</b><span>찍어 둔 영상을 돌려 봅니다</span></button>
                 <button type="button" id="btnPi">
-                  <b>기체 카메라</b><span>드론에 달린 카메라로 바로 봅니다</span></button>
+                  <b>기체·중계 카메라</b><span>T10 직결 또는 폰 중계 서버(serve_web.py)에서 봅니다</span></button>
               </div>
               <input type="file" id="file" accept="video/*" hidden>
               <select id="camSel" hidden></select>
@@ -307,7 +326,7 @@ select,#areaIn,#gW,#gH{background:var(--card);border:1px solid var(--edge);color
             </div>
           </div>
 
-          <div class="ov" id="msg" hidden></div>
+          <div class="ov" id="msg"><b>드론 영상에 연결하는 중</b><span>잠시만 기다려 주세요.</span></div>
           <div id="stageHint">Esc 나가기 · r 회전 · m 수동 출동</div>
         </div>
       </div>
@@ -330,6 +349,23 @@ select,#areaIn,#gW,#gH{background:var(--card);border:1px solid var(--edge);color
     </div>
 
     <div id="right">
+      <div class="card" id="act" hidden>
+        <div class="hd"><span class="n">구동부</span>
+          <span class="r" id="actRt">SSH 연결 안 됨</span></div>
+        <div class="actBody">
+          <div class="actRow"><span>1번</span><i id="actS1">—</i>
+            <button type="button" data-ch="1" data-cmd="1e" disabled>전개</button>
+            <button type="button" data-ch="1" data-cmd="1r" disabled>수축</button></div>
+          <div class="actRow"><span>2번</span><i id="actS2">—</i>
+            <button type="button" data-ch="2" data-cmd="2e" disabled>전개</button>
+            <button type="button" data-ch="2" data-cmd="2r" disabled>수축</button></div>
+          <div class="actRow"><span>둘 다</span><i></i>
+            <button type="button" data-ch="all" data-cmd="e" disabled>전개</button>
+            <button type="button" data-ch="all" data-cmd="r" disabled>수축</button></div>
+          <button type="button" id="actStop">정지 (Esc)</button>
+          <div id="actNote" role="status">연결하는 중</div>
+        </div>
+      </div>
       <div class="card">
         <div class="hd"><span class="n">전술 지도</span>
           <span class="r" id="tacRt"></span></div>
@@ -369,6 +405,7 @@ select,#areaIn,#gW,#gH{background:var(--card);border:1px solid var(--edge);color
   <div id="camBack">화면 쪽 결과를 기다리는 중</div>
   <div class="btns">
     <button type="button" id="camFlip">앞뒤 전환</button>
+    <button type="button" id="camShare" hidden>화면 공유</button>
     <button type="button" id="camStop">중지</button>
   </div>
   <p class="hint">화면이 꺼지면 영상도 끊깁니다. 폰을 관객 쪽으로 높이 드세요.</p>
@@ -378,5 +415,6 @@ select,#areaIn,#gW,#gH{background:var(--card);border:1px solid var(--edge);color
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
 <script type="module" src="./app.js"></script>
+<script type="module" src="./actuator.js"></script>
 </body>
 </html>
