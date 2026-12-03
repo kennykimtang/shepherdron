@@ -7,11 +7,13 @@ import { MjpegSplitter, jpegSize } from "./mjpeg.js";
 import { WorkerDetector } from "./detect-client.js";
 import { HeadTracker, presetFromQuery } from "./tracker.js";
 const DET = presetFromQuery(location.search);
-/* 혼잡 기준(명/㎡). 공개 시연은 깐깐하게 — 3 명/㎡ 이상이면 최고 단계다.
+/* 혼잡 기준(명/㎡). 시연용으로 아주 낮게 잡았다 — 공식 기준이 아니다.
+ * 밀도는 사람마다 반경 0.75 m 의 종 모양으로 퍼뜨려 더하므로 한 사람의 꼭대기가
+ * 약 0.28 이다. 그래서 혼자면 관심, 둘이면 주의, 셋이면 경계, 다섯이 모이면 심각.
  * ?tiers=1,2,3,4 처럼 주면 그 값을 쓴다(오름차순 네 개). */
 const TIERS = (() => {
   const t = (new URLSearchParams(location.search).get("tiers") || "").split(",").map(Number);
-  return t.length === 4 && t.every((v, i) => v > 0 && (!i || v > t[i - 1])) ? t : [0.75, 1.5, 2.25, 3];
+  return t.length === 4 && t.every((v, i) => v > 0 && (!i || v > t[i - 1])) ? t : [0.25, 0.45, 0.7, 1.0];
 })();
 import { LivePlayer, canDecode } from "./live.js";
 import { Broadcast, STREAM, cropRect, blackBars } from "./broadcast.js";
