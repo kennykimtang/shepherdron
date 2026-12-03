@@ -230,6 +230,11 @@ select,#areaIn,#gW,#gH{background:var(--card);border:1px solid var(--edge);color
   #logList{max-height:200px}
   #top .tag{display:none}
 }
+@media (max-width:640px){
+  #top{height:auto;flex-wrap:wrap;padding:8px 12px;row-gap:6px}
+  #bar{margin-left:0;width:100%;flex-wrap:wrap;overflow:visible}
+  #btnRec{order:-1}
+}
 body.viewer #video{display:block;position:absolute;width:2px;height:2px;opacity:.01;pointer-events:none}
 body.viewer #msn,body.viewer #stageHint{display:none}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
