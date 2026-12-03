@@ -203,7 +203,7 @@ function showRunControls(on) {
   const ids = S.viewer ? ["btnHeat", "btnBox", "btnCamFull", "btnRec"] : ["btnDispatch", "vr1", "btnHeat", "btnBox",
                     "btnRot", "btnCamFull", "btnRec", "btnSync", "areaIn", "btnGround",
                     "gW", "gH", "tileSel", "everySel"];
-  for (const id of ids) $(id).hidden = !on;
+  for (const id of ids) { const el = $(id); if (el) el.hidden = !on; }   // 예전 화면이 캐시돼 버튼이 없어도 멈추지 않는다
 }
 
 /* 검출기를 만든다. 되도록 워커에서 — 화면 스레드를 비워 두어야 영상이 안 끊긴다.
@@ -1233,9 +1233,9 @@ const REC = new Recorder({
              fps: NET.rx?.fps, mbps: NET.rx ? NET.rx.kbps / 1000 : NaN,
              net: NET.on ? NET.state : "local" };
   },
-  onTick: (el) => { $("btnRec").textContent = `● ${clock(el)} 정지`; },
+  onTick: (el) => { if ($("btnRec")) $("btnRec").textContent = `● ${clock(el)} 정지`; },
 });
-$("btnRec").onclick = () => {
+if ($("btnRec")) $("btnRec").onclick = () => {
   const b = $("btnRec");
   if (!Recorder.supported()) { addLog("이 브라우저는 녹화를 지원하지 않습니다", T.warn ?? T.accent); return; }
   if (REC.on) {
