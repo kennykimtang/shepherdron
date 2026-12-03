@@ -341,7 +341,10 @@ function startNet() {
   document.body.classList.add("viewer");
   netBlank(); netName();
   modelCached().then((c) => c && netDetector()).catch(() => {});
-  NET.link = new Broadcast({ onState: netState, onTrack: netTrack, hidden: () => document.hidden,
+  // ?id=폰앱에보이는ID 로 열면 그 방송을 받는다. 앱에서 ID 를 못 맞췄을 때 쓴다.
+  const q = new URLSearchParams(location.search), qid = (q.get("id") || "").trim();
+  const stream = /^[A-Za-z0-9_-]{1,64}$/.test(qid) ? { ...STREAM, id: qid, password: q.get("pw") || "" } : STREAM;
+  NET.link = new Broadcast({ stream, onState: netState, onTrack: netTrack, hidden: () => document.hidden,
                              onStats: (s) => { NET.rx = s; } }).start();
 }
 
