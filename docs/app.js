@@ -5,7 +5,8 @@ import * as V from "./vision.js";
 import { Detector, modelCached } from "./detector.js";
 import { MjpegSplitter, jpegSize } from "./mjpeg.js";
 import { WorkerDetector } from "./detect-client.js";
-import { HeadTracker, KEEP } from "./tracker.js";
+import { HeadTracker, presetFromQuery } from "./tracker.js";
+const DET = presetFromQuery(location.search);
 import { LivePlayer, canDecode } from "./live.js";
 import { Broadcast, STREAM, cropRect, blackBars } from "./broadcast.js";
 import { hostDisplay, joinAsCamera, cameraUrl, drawQr, readCode } from "./link.js";
@@ -38,7 +39,7 @@ const S = {
   heat: true, boxes: true, roi: null, areaM2: null, tiles: 1,
   hfov: 70, sigma: 0.75, tiers: V.DEFAULT_TIERS,
   hot: new V.HotspotFilter(), hotPx: new V.HotspotFilter(), lastBearing: null,
-  auto: new V.AutoPlane({ hfov: 70 }), track: new HeadTracker(), detQ: [], remote: false, detAt: 0,
+  auto: new V.AutoPlane({ hfov: 70 }), track: new HeadTracker(DET), detQ: [], remote: false, detAt: 0,
   ground: new V.GroundPlane(), mem: new V.BearingMemory(), calib: null,
   sync: false, detReady: false,
   level: new V.LevelFilter(8),
@@ -442,7 +443,7 @@ async function detectLoop() {
     detCtx.drawImage(srcCv, 0, 0);
     try {
       const epoch = NET.state;
-      const preds = await S.det.detect(detCv, { tiles: S.tiles, conf: KEEP, iouThr: 0.5 });
+      const preds = await S.det.detect(detCv, { tiles: S.tiles, conf: DET.keep, iouThr: 0.5 });
       if (NET.on && (epoch !== "live" || NET.state !== "live")) continue;   // 끊긴 장면의 결과는 버린다
       S.track.update(preds, vt);
       S.lastPeople = S.track.at(vt);

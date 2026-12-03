@@ -15,10 +15,25 @@ export const TRUST = 0.14;       // 여러 장에 걸친 평균 점수가 이 �
 export const DOUBT = 0.10;       // 이 아래로 내려가야 거둔다. 둘을 벌려 두어야 깜빡이지 않는다
 const SURE = 0.55;               // 이 이상이면 한 번만 봐도 사람으로 친다
 
+/* 공개 화면 기본값. 놓치는 것보다 헛세는 것이 더 눈에 띄어서 기준을 올렸다.
+ * ?det=loose 면 예전 값, ?det=strict 면 더 깐깐하게, ?conf=0.35 처럼 직접 줄 수도 있다. */
+export const PRESETS = {
+  loose:  { birth: BIRTH, keep: KEEP, trust: TRUST, doubt: DOUBT, minHits: 3, sure: SURE, sizeGate: false },
+  normal: { birth: 0.25, keep: 0.10, trust: 0.30, doubt: 0.20, minHits: 4, sure: 0.60, sizeGate: true },
+  strict: { birth: 0.35, keep: 0.12, trust: 0.42, doubt: 0.28, minHits: 5, sure: 0.70, sizeGate: true },
+};
+export function presetFromQuery(search) {
+  const q = new URLSearchParams(search);
+  const base = { ...(PRESETS[q.get("det")] || PRESETS.normal) };
+  const c = parseFloat(q.get("conf"));
+  if (c > 0 && c < 1) Object.assign(base, { trust: c, birth: c * 0.85, doubt: c * 0.65, sure: Math.max(c + 0.25, 0.5) });
+  return base;
+}
+
 export class HeadTracker {
   constructor({ coastS = 0.45, birth = BIRTH, keep = KEEP, trust = TRUST,
-                doubt = DOUBT, minHits = 3 } = {}) {
-    Object.assign(this, { coastS, birth, keep, trust, doubt, minHits });
+                doubt = DOUBT, minHits = 3, sure = SURE, sizeGate = false } = {}) {
+    Object.assign(this, { coastS, birth, keep, trust, doubt, minHits, sure, sizeGate });
     this.reset();
   }
   reset() { this.tr = []; this.t = null; this.id = 0; this.mx = 0; this.my = 0; }
@@ -74,11 +89,31 @@ export class HeadTracker {
       return age <= Math.min(this.coastS, 0.15 + 0.12 * k.hits);
     });
     this.#dedupe();
+    const odd = this.sizeGate ? this.#oddSize() : new Set();
     for (const k of this.tr) {
-      if (!k.on) k.on = k.hits >= this.minHits ? k.s >= this.trust : k.s >= SURE;
+      if (odd.has(k)) { k.on = false; continue; }
+      if (!k.on) k.on = k.hits >= this.minHits ? k.s >= this.trust : k.s >= this.sure;
       else if (k.s < this.doubt) k.on = false;
     }
     return this;
+  }
+
+  /* 원근 때문에 머리 크기는 화면 높이(y)에 따라 거의 직선으로 변한다. 믿을 만한
+   * 머리들로 h = a + b·y 를 맞추고, 그 줄에서 크게(1.8배 넘게) 벗어난 것은 머리가
+   * 아닌 것(가방, 표지판, 바닥 무늬)으로 본다. 머리가 적으면 하지 않는다. */
+  #oddSize() {
+    const odd = new Set();
+    const ref = this.tr.filter((k) => !k.dup && k.hits >= this.minHits && k.s >= this.trust);
+    if (ref.length < 8) return odd;
+    let fit = lsq(ref, null);
+    const res = ref.map((k) => Math.log(k.h / Math.max(1, fit(k.cy))));
+    const lim = Math.max(0.6, 3 * 1.4826 * med(res.map(Math.abs)));
+    fit = lsq(ref, (k, i) => Math.abs(res[i]) <= lim) || fit;     // 튀는 것을 빼고 한 번 더
+    for (const k of this.tr) {
+      const p = fit(k.cy);
+      if (p > 2 && Math.abs(Math.log(k.h / p)) > Math.max(0.6, lim)) odd.add(k);
+    }
+    return odd;
   }
 
   /* 한 머리에 줄이 둘 붙으면 오래되고 확실한 쪽만 남긴다. */
@@ -133,4 +168,11 @@ export class HeadTracker {
   }
 }
 
+function lsq(K, use) {
+  let n = 0, sy = 0, sh = 0, syy = 0, syh = 0;
+  K.forEach((k, i) => { if (use && !use(k, i)) return; n++; sy += k.cy; sh += k.h; syy += k.cy * k.cy; syh += k.cy * k.h; });
+  if (n < 4) return null;
+  const d = n * syy - sy * sy, b = Math.abs(d) < 1e-6 ? 0 : (n * syh - sy * sh) / d, a = (sh - b * sy) / n;
+  return (y) => a + b * y;
+}
 function med(a) { a.sort((x, y) => x - y); return a[a.length >> 1]; }
