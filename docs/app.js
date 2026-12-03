@@ -7,13 +7,18 @@ import { MjpegSplitter, jpegSize } from "./mjpeg.js";
 import { WorkerDetector } from "./detect-client.js";
 import { HeadTracker, presetFromQuery } from "./tracker.js";
 const DET = presetFromQuery(location.search);
-/* 혼잡 기준(명/㎡). 시연용으로 아주 낮게 잡았다 — 공식 기준이 아니다.
- * 밀도는 사람마다 반경 0.75 m 의 종 모양으로 퍼뜨려 더하므로 한 사람의 꼭대기가
- * 약 0.28 이다. 그래서 혼자면 관심, 둘이면 주의, 셋이면 경계, 다섯이 모이면 심각.
- * ?tiers=1,2,3,4 처럼 주면 그 값을 쓴다(오름차순 네 개). */
+/* 등급 = 가까이 붙은 무리의 평균 간격(m). [관심, 주의, 경계, 심각] 이 되는 간격.
+ * 경계는 3명, 심각은 4명 이상 무리여야 한다. 시연용 — 공식 기준이 아니다.
+ * ?gap=1.2,0.9,0.7,0.5 처럼 내림차순 네 개로 바꿀 수 있다. */
+const GAPS = (() => {
+  const g = (new URLSearchParams(location.search).get("gap") || "").split(",").map(Number);
+  return g.length === 4 && g.every((v, i) => v > 0 && (!i || v < g[i - 1])) ? g : V.DEFAULT_GAPS;
+})();
+/* 밀집도 색과 추이 그래프의 눈금(명/㎡). 등급은 위 GAPS 로 정한다.
+ * ?tiers=0.5,1,1.5,2 처럼 오름차순 네 개로 바꿀 수 있다. */
 const TIERS = (() => {
   const t = (new URLSearchParams(location.search).get("tiers") || "").split(",").map(Number);
-  return t.length === 4 && t.every((v, i) => v > 0 && (!i || v > t[i - 1])) ? t : [0.25, 0.45, 0.7, 1.0];
+  return t.length === 4 && t.every((v, i) => v > 0 && (!i || v > t[i - 1])) ? t : [0.5, 1, 1.5, 2];
 })();
 import { LivePlayer, canDecode } from "./live.js";
 import { Broadcast, STREAM, cropRect, blackBars } from "./broadcast.js";
@@ -494,6 +499,10 @@ function analyse(W, H, now) {
   const field = V.densityField(people, S.sigma, gp ? null : mPerPx, gp, W, H);
   const roi = V.analyzeRoi(field, S.roi, W, H,
                            { tiers: S.tiers, areaM2: S.areaM2, ground: gp });
+  // 등급은 사람 사이 간격으로 정한다(시연용). 밀집도 숫자와 색은 그대로 둔다.
+  const sp = V.spacingLevel(people, { mPerPx, ground: gp, gaps: GAPS });
+  roi.level = sp.level; roi.gap = sp.gap;
+  if (sp.center) roi.peakPoint = sp.center;
   roi.level = S.level.update(roi.level);
   // 화면 표시도 같은 이유로 걸러 준다. 단위가 픽셀이라 문턱을 화면폭에 맞춘다.
   S.hotPx.deadbandM = W * 0.012; S.hotPx.jumpM = W * 0.06;

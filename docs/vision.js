@@ -895,3 +895,45 @@ export class Mission {
     if (this.trail.length > 600) this.trail.shift();
   }
 }
+
+/* 간격으로 매기는 등급(시연용). 밀도 합계 대신 "서로 얼마나 붙어 섰나"를 본다.
+ * 사람 사이가 link m 안이면 같은 무리로 묶고, 가장 빽빽한 무리의 평균 최근접 간격으로
+ * 등급을 정한다. gaps 는 [관심, 주의, 경계, 심각] 이 되는 간격(m, 내림차순)이다.
+ * 혼자거나 둘뿐이면 붙어 있어도 관심까지만 올린다. 경계는 3명, 심각은 4명 이상 무리. */
+export const DEFAULT_GAPS = [1.2, 0.9, 0.7, 0.5];
+export function spacingLevel(people, { mPerPx = null, ground = null, gaps = DEFAULT_GAPS } = {}) {
+  const n = people.length, out = { level: 0, gap: null, size: 0, center: null };
+  if (n < 2) return out;
+  const gp = ground && ground.ok ? ground : null;
+  const gxy = gp ? people.map((p) => gp.headToGround(p.x, headY(p))) : null;
+  const sc = people.map((p) => mPerPx ?? HEAD_H_M / Math.max(1, p.boxH));
+  const dist = (i, j) => {
+    if (gxy) return gxy[i] && gxy[j] ? Math.hypot(gxy[i][0] - gxy[j][0], gxy[i][1] - gxy[j][1]) : Infinity;
+    return Math.hypot(people[i].x - people[j].x, people[i].y - people[j].y) * (sc[i] + sc[j]) * 0.5;
+  };
+  const link = gaps[0];
+  const nn = new Array(n).fill(Infinity), root = [...Array(n).keys()];
+  const find = (i) => (root[i] === i ? i : (root[i] = find(root[i])));
+  for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+    const d = dist(i, j);
+    if (d < nn[i]) nn[i] = d;
+    if (d < nn[j]) nn[j] = d;
+    if (d <= link) root[find(i)] = find(j);
+  }
+  const groups = new Map();
+  for (let i = 0; i < n; i++) if (nn[i] <= link) {
+    const r = find(i); if (!groups.has(r)) groups.set(r, []); groups.get(r).push(i);
+  }
+  for (const g of groups.values()) {
+    const gap = g.reduce((a, i) => a + nn[i], 0) / g.length;
+    let lv = 1;
+    for (let k = 1; k < gaps.length; k++) if (gap <= gaps[k]) lv = k + 1;
+    lv = Math.min(lv, g.length >= 4 ? 4 : g.length === 3 ? 3 : 1);
+    if (lv > out.level || (lv === out.level && (out.gap == null || gap < out.gap))) {
+      const cx = g.reduce((a, i) => a + people[i].x, 0) / g.length;
+      const cy = g.reduce((a, i) => a + people[i].y, 0) / g.length;
+      Object.assign(out, { level: lv, gap, size: g.length, center: [cx, cy] });
+    }
+  }
+  return out;
+}
