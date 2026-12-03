@@ -56,6 +56,7 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;letter
 .tb{padding:6px 11px;font-size:13px;color:var(--ink2);border-radius:6px;white-space:nowrap}
 .tb:hover{background:var(--hover);color:var(--ink)}
 .tb[aria-pressed="true"]{background:var(--hover);color:var(--ink);font-weight:500}
+.tb.rec{background:#e5484d;color:#fff;font-weight:500;font-variant-numeric:tabular-nums}
 .tb.act{background:var(--accent);color:#fff;font-weight:500}
 .tb.act:hover{background:var(--accent);filter:brightness(1.07)}
 .tb:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
@@ -254,6 +255,8 @@ body.viewer #msn,body.viewer #stageHint{display:none}
       <button class="tb" id="btnSync" type="button" aria-pressed="false" hidden title="s — 검출한 프레임을 그대로 보여 준다. 끄면 영상은 매끄럽지만 박스가 뒤따른다">프레임 맞춤</button>
       <button class="tb" id="btnRot" type="button" hidden title="r — 영상이 누워 있을 때">회전</button>
       <button class="tb" id="btnCamFull" type="button" hidden title="c">카메라 크게</button>
+      <button class="tb" id="btnRec" type="button" aria-pressed="false" hidden
+              title="분석 화면 · 원본 영상 · 1초 기록(CSV)을 이 컴퓨터에 저장합니다. 10분마다 파일을 나눠 내려받습니다">녹화</button>
       <button class="tb" id="btnFull" type="button" title="f">창 전체화면</button>
       <input id="areaIn" type="number" min="1" step="1" placeholder="촬영 면적 ㎡"
              title="찍고 있는 구역의 실제 넓이. 넣으면 밀도가 정확해진다" hidden>

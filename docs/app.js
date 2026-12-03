@@ -9,6 +9,7 @@ import { HeadTracker, presetFromQuery } from "./tracker.js";
 const DET = presetFromQuery(location.search);
 import { LivePlayer, canDecode } from "./live.js";
 import { Broadcast, STREAM, cropRect, blackBars } from "./broadcast.js";
+import { Recorder, clock } from "./recorder.js";
 import { hostDisplay, joinAsCamera, cameraUrl, drawQr, readCode } from "./link.js";
 
 const $ = (id) => document.getElementById(id);
@@ -199,8 +200,8 @@ function fail(text) {
 
 /* 실행 중에만 보이는 조작 */
 function showRunControls(on) {
-  const ids = S.viewer ? ["btnHeat", "btnBox", "btnCamFull"] : ["btnDispatch", "vr1", "btnHeat", "btnBox",
-                    "btnRot", "btnCamFull", "btnSync", "areaIn", "btnGround",
+  const ids = S.viewer ? ["btnHeat", "btnBox", "btnCamFull", "btnRec"] : ["btnDispatch", "vr1", "btnHeat", "btnBox",
+                    "btnRot", "btnCamFull", "btnRec", "btnSync", "areaIn", "btnGround",
                     "gW", "gH", "tileSel", "everySel"];
   for (const id of ids) $(id).hidden = !on;
 }
@@ -1220,6 +1221,34 @@ $("btnFull").onclick = () => goFull(document.documentElement);
 // 카메라 영역만 키운다. 발표 중 영상만 크게 보여 줄 때 쓴다.
 $("btnCamFull").onclick = () => goFull($("stage"));
 $("camSel").onchange = () => { if (S.stream) startCam(); };
+
+/* 녹화 — 이 브라우저에 파일로 남긴다. 서버로는 아무것도 보내지 않는다. */
+const REC = new Recorder({
+  view: $("view"),
+  raw: () => { const o = $("video").srcObject; return o instanceof MediaStream ? o : null; },
+  status: () => {
+    const r = S.view?.roi, L = r ? V.levelInfo(r.level) : null;
+    return { count: r?.count, peak: r?.peakDensity, mean: r?.density,
+             level: r ? V.levelTag(r.level) : "", levelColor: L?.color,
+             fps: NET.rx?.fps, mbps: NET.rx ? NET.rx.kbps / 1000 : NaN,
+             net: NET.on ? NET.state : "local" };
+  },
+  onTick: (el) => { $("btnRec").textContent = `● ${clock(el)} 정지`; },
+});
+$("btnRec").onclick = () => {
+  const b = $("btnRec");
+  if (!Recorder.supported()) { addLog("이 브라우저는 녹화를 지원하지 않습니다", T.warn ?? T.accent); return; }
+  if (REC.on) {
+    REC.stop();
+    b.classList.remove("rec"); b.setAttribute("aria-pressed", "false"); b.textContent = "녹화";
+    addLog(`녹화를 마쳤습니다. 마지막 파일과 기록 CSV 를 내려받습니다`, T.accent);
+  } else {
+    REC.start();
+    b.classList.add("rec"); b.setAttribute("aria-pressed", "true"); b.textContent = "● 00:00 정지";
+    addLog(`녹화 시작 · ${REC.recs.length > 1 ? "분석 화면 + 원본 영상" : "분석 화면"} · 10분마다 나눠 저장`, T.accent);
+  }
+};
+addEventListener("beforeunload", (e) => { if (REC.on) { e.preventDefault(); e.returnValue = ""; } });
 
 addEventListener("keydown", (e) => {
   if (e.target.tagName === "SELECT") return;
