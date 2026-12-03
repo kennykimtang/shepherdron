@@ -7,6 +7,12 @@ import { MjpegSplitter, jpegSize } from "./mjpeg.js";
 import { WorkerDetector } from "./detect-client.js";
 import { HeadTracker, presetFromQuery } from "./tracker.js";
 const DET = presetFromQuery(location.search);
+/* 혼잡 기준(명/㎡). 공개 시연은 깐깐하게 — 3 명/㎡ 이상이면 최고 단계다.
+ * ?tiers=1,2,3,4 처럼 주면 그 값을 쓴다(오름차순 네 개). */
+const TIERS = (() => {
+  const t = (new URLSearchParams(location.search).get("tiers") || "").split(",").map(Number);
+  return t.length === 4 && t.every((v, i) => v > 0 && (!i || v > t[i - 1])) ? t : [0.75, 1.5, 2.25, 3];
+})();
 import { LivePlayer, canDecode } from "./live.js";
 import { Broadcast, STREAM, cropRect, blackBars } from "./broadcast.js";
 import { Recorder, clock } from "./recorder.js";
@@ -38,7 +44,7 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", readToke
 const S = {
   running: false, stream: null, model: null,
   heat: true, boxes: true, roi: null, areaM2: null, tiles: 1,
-  hfov: 70, sigma: 0.75, tiers: V.DEFAULT_TIERS,
+  hfov: 70, sigma: 0.75, tiers: TIERS,
   hot: new V.HotspotFilter(), hotPx: new V.HotspotFilter(), lastBearing: null,
   auto: new V.AutoPlane({ hfov: 70 }), track: new HeadTracker(DET), detQ: [], remote: false, detAt: 0,
   ground: new V.GroundPlane(), mem: new V.BearingMemory(), calib: null,
