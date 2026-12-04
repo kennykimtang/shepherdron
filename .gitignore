@@ -46,3 +46,5 @@ patent/anim/*.blend1
 
 # 특허 출원 전 공개 금지 (저장소가 PUBLIC). 출원 후 이 줄을 지운다.
 patent/
+t10_first_frame.jpg
+t10_raw.h264

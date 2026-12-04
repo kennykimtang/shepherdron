@@ -13,3 +13,7 @@ pymavlink>=2.4.40
 
 # 개발/CI
 pytest>=8.0.0
+
+# T10 조종기 영상 (hardware/skydroid_t10.py)
+pyserial>=3.5
+av>=14.0.0
